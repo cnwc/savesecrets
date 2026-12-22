@@ -14,7 +14,7 @@ import {
 	scrubValue,
 } from "../core.ts";
 
-const secrets = { "root-pw": "unit-test-root-value", openai: "unit-test-openai-value" };
+const secrets = { ["root-pw"]: "unit-test-root-value", openai: "unit-test-openai-value" };
 
 test("prepareCommand rewrites unquoted and double-quoted placeholders to env refs", () => {
 	const a = prepareCommand("echo {{secret:root-pw}}", secrets);
