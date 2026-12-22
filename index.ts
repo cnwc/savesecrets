@@ -65,6 +65,16 @@ export default function (pi: ExtensionAPI) {
 		return { action: "transform", text: next };
 	});
 
+	// Context files (AGENTS.md etc.) are embedded in the system prompt and
+	// persisted in the session transcript; scrub both representations.
+	pi.on("before_agent_start", (event) => {
+		const scrub = createScrubber(getSecrets());
+		const cleanOptions = scrubValue(event.systemPromptOptions, scrub);
+		Object.assign(event.systemPromptOptions, cleanOptions);
+		const systemPrompt = scrub(event.systemPrompt);
+		if (systemPrompt !== event.systemPrompt) return { systemPrompt };
+	});
+
 	// Defense in depth: scrub whatever is about to leave the machine.
 	pi.on("before_provider_request", (event) => {
 		const scrub = createScrubber(getSecrets());
