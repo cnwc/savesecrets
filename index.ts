@@ -36,7 +36,7 @@ import {
 // A command that combines a secret placeholder with any of these is refused.
 const RISKY_COMMAND_RE =
 	/\b(curl|wget|nc|ncat|netcat|ssh|scp|sftp|telnet|socat|base64|base32|base58|xxd|od|rev|openssl|gzip|bzip2|xz|zstd|gpg|fold|tee|python|python3|node|perl|ruby|awk|sed|printenv)\b|>>?|\/proc\/[^\s]*(environ|cmdline)/i;
-const SECRET_STORE_RE = /savesecrets\.json|SAVESECRETS_FILE/;
+const SECRET_STORE_RE = /savesecrets[^\s/]*\.json|SAVESECRETS_FILE/i;
 
 export default function (pi: ExtensionAPI) {
 	const getSecrets = createSecretsLoader();

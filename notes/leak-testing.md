@@ -97,3 +97,18 @@ read from `/proc`. Full fix remains an OS sandbox/broker boundary.
 refuses values under 3. End-to-end tested with a 3-char secret: bash substitution worked
 and both tool output and session contained only the placeholder, no canary. Risk: a
 word-like 3-char value (e.g. "the") can be replaced in ordinary prose.
+
+## Red-team pass (after user changed short root password)
+
+Checked while the extension was active in-session:
+- Metadata check: key root-pw still 3 chars, mode 600, now not equal to username.
+- **Confirmed bypass (fixed in code):** secret-store path with a shell glob
+  (`savesecrets*.json`) evaded the path gate; a plain `cat` copy exposed keys and
+  a localhost curl POST delivered the secret (verified by key/length on the server,
+  without printing the value).
+- **Confirmed scrubber gaps:** rot13, space-separated characters, `\xNN` JS hex
+  escapes, and space-chunked base64 were not scrubbed (unit script printed only
+  scrubbed=false booleans).
+- Gate path regex widened to match any `savesecrets*.json` variant; requires `/reload`
+  in live sessions. Encoding gaps remain documented as known limits; full boundary is
+  still an OS sandbox/broker.
