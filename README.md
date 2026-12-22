@@ -42,6 +42,7 @@ echo '{{secret:root-pw}}' | su -c 'some command'
 From inside pi:
 
 - `/secret add <name>` — prompt for and save a secret (minimum 6 characters)
+- `/secret add <name> --force` — accept a short secret (minimum 3 characters; boundary scrubbing)
 - `/secret list` — list named placeholders
 - `/secret rm <name>` — remove one
 
@@ -67,5 +68,8 @@ pi extension list.
   arbitrary transforms, character-splitting, and XOR/custom ciphers are not.
 - Files written outside the workspace cwd are not rescanned.
 - The injected env vars are inherited by child processes of that one command.
-- Values shorter than 4 characters are not scrubbed (too many false positives); `/secret
-  add` refuses values under 6 characters.
+- Values of 3–5 characters are scrubbed only with token-boundary matching (not encoded
+  forms); `/secret add` requires `--force` under 6 characters and refuses values under 3.
+  Word-like short secrets can be replaced in ordinary text.
+- Manually written 3–5 character secrets are also boundary-scrubbed, even without
+  `--force`, since the loader does not record how they were added.

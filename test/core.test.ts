@@ -65,9 +65,16 @@ test("scrubber decodes base64 of a larger string containing a secret", () => {
 	assert.equal(scrub(`out: ${blob}`), `out: ${placeholder("openai")}`);
 });
 
-test("scrubber skips very short values", () => {
+test("scrubber skips very short values under 3 chars", () => {
 	const scrub = createScrubber({ pin: "12" });
 	assert.equal(scrub("1234"), "1234");
+});
+
+test("scrubber matches 3-char secrets at token boundaries only", () => {
+	const scrub = createScrubber({ root: "Q7x" });
+	assert.equal(scrub("pw=Q7x."), `pw=${placeholder("root")}.`);
+	assert.equal(scrub("Q7x"), placeholder("root"));
+	assert.equal(scrub("xQ7x Q7x_1"), "xQ7x Q7x_1");
 });
 
 test("scrubValue handles nested structures and leaves non-strings", () => {

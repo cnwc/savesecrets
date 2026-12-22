@@ -89,3 +89,11 @@ cases were blocked by the gate (base64, rev, file write, HTTP exfil).
 Residual bypasses: arbitrary encodings / split characters, tools not on the risky list,
 writes outside cwd, child processes inheriting env, and anything a same-user process can
 read from `/proc`. Full fix remains an OS sandbox/broker boundary.
+
+## Short secrets (3–5 chars)
+
+`/secret add --force` now accepts values down to 3 characters; the scrubber matches
+3–5 char values only at ASCII token boundaries (not substring/encoded forms) and
+refuses values under 3. End-to-end tested with a 3-char secret: bash substitution worked
+and both tool output and session contained only the placeholder, no canary. Risk: a
+word-like 3-char value (e.g. "the") can be replaced in ordinary prose.

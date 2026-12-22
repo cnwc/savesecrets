@@ -23,6 +23,8 @@ import {
 	envVarName,
 	loadSecrets,
 	MIN_ADDED_SECRET_LENGTH,
+	MIN_SCRUB_LENGTH,
+	MIN_SHORT_SECRET_LENGTH,
 	placeholder,
 	PLACEHOLDER_RE,
 	prepareCommand,
@@ -131,11 +133,11 @@ export default function (pi: ExtensionAPI) {
 		return scrubValue(event.payload, scrub);
 	});
 
-	// /secret add <name> | list | rm <name> — manage secrets without leaving pi.
+	// /secret add <name> [--force] | list | rm <name> — manage secrets without leaving pi.
 	pi.registerCommand("secret", {
-		description: "Manage savesecrets: /secret add <name> | list | rm <name>",
+		description: "Manage savesecrets: /secret add <name> [--force] | list | rm <name>",
 		handler: async (args, ctx) => {
-			const [action, name] = args.trim().split(/\s+/);
+			const [action, name, flag] = args.trim().split(/\s+/);
 			const file = defaultSecretsFile();
 			const save = (map: SecretMap) => {
 				mkdirSync(dirname(file), { recursive: true });
@@ -167,10 +169,18 @@ export default function (pi: ExtensionAPI) {
 				}
 				const value = await ctx.ui.input(`Value for ${placeholder(name)}:`);
 				if (!value) return;
-				if (value.length < MIN_ADDED_SECRET_LENGTH) {
+				if (value.length < MIN_SHORT_SECRET_LENGTH) {
 					ctx.ui.notify(
-						`Secret too short: use at least ${MIN_ADDED_SECRET_LENGTH} characters so it can be scrubbed safely.`,
+						`Secret too short: use at least ${MIN_SHORT_SECRET_LENGTH} characters (values under ${MIN_SHORT_SECRET_LENGTH} cannot be scrubbed safely).`,
 						"error",
+					);
+					return;
+				}
+				const forced = flag === "--force";
+				if (value.length < MIN_ADDED_SECRET_LENGTH && !forced) {
+					ctx.ui.notify(
+						`Secret shorter than ${MIN_ADDED_SECRET_LENGTH} characters: re-run /secret add ${name} --force to accept it. Short values use token-boundary scrubbing only, so word-like values may be replaced in ordinary text.`,
+						"warning",
 					);
 					return;
 				}
@@ -178,13 +188,13 @@ export default function (pi: ExtensionAPI) {
 				map[name] = value;
 				save(map);
 				ctx.ui.notify(
-					`Saved ${placeholder(name)} (shell env ${envVarName(name)}) to ${file} (0600)`,
+					`Saved ${placeholder(name)} (shell env ${envVarName(name)}) to ${file} (0600)${value.length < MIN_SCRUB_LENGTH ? " — short value: boundary scrubbing only" : ""}`,
 					"info",
 				);
 				return;
 			}
 
-			ctx.ui.notify("Usage: /secret add <name> | list | rm <name>", "info");
+			ctx.ui.notify("Usage: /secret add <name> [--force] | list | rm <name>", "info");
 		},
 	});
 }

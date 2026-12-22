@@ -4,9 +4,11 @@ import { join } from "node:path";
 
 /** Placeholder syntax the agent sees in place of a real secret. */
 export const PLACEHOLDER_RE = /\{\{secret:([A-Za-z0-9_.-]+)\}\}/g;
-/** Values shorter than this are too common to scrub safely. */
+/** Values shorter than this use token-boundary matching instead of substring matching. */
 export const MIN_SCRUB_LENGTH = 4;
-/** /secret add refuses values shorter than this. */
+/** Shortest value that can be scrubbed at all (only with /secret add --force). */
+export const MIN_SHORT_SECRET_LENGTH = 3;
+/** /secret add refuses values shorter than this unless --force is passed. */
 export const MIN_ADDED_SECRET_LENGTH = 6;
 
 export type SecretMap = Record<string, string>;
@@ -181,13 +183,19 @@ function tryDecodeToken(token: string, secrets: SecretMap, minLength: number): s
 /**
  * Build a function that turns any text containing real secret values — raw or
  * in common encodings (reverse, URL-encode, base64, hex) — back into placeholders.
+ * Values shorter than minLength (but >= MIN_SHORT_SECRET_LENGTH) use token-boundary
+ * matching only: false positives in prose are possible for short/word-like secrets.
  */
 export function createScrubber(secrets: SecretMap, minLength = MIN_SCRUB_LENGTH): (text: string) => string {
-	const entries = Object.entries(secrets).filter(([, value]) => value.length >= minLength);
-	if (entries.length === 0) return (text) => text;
+	const entries = Object.entries(secrets);
+	const longEntries = entries.filter(([, value]) => value.length >= minLength);
+	const shortEntries = entries.filter(
+		([, value]) => value.length >= MIN_SHORT_SECRET_LENGTH && value.length < minLength,
+	);
+	if (longEntries.length === 0 && shortEntries.length === 0) return (text) => text;
 
 	const valueToPlaceholder = new Map<string, string>();
-	for (const [name, value] of entries) {
+	for (const [name, value] of longEntries) {
 		for (const form of encodedForms(value)) {
 			if (form.length >= minLength && !valueToPlaceholder.has(form)) {
 				valueToPlaceholder.set(form, placeholder(name));
@@ -195,20 +203,33 @@ export function createScrubber(secrets: SecretMap, minLength = MIN_SCRUB_LENGTH)
 		}
 	}
 	const keys = [...valueToPlaceholder.keys()].sort((a, b) => b.length - a.length);
-	const exactRe = new RegExp(keys.map(escapeRegex).join("|"), "g");
+	const exactRe = keys.length > 0 ? new RegExp(keys.map(escapeRegex).join("|"), "g") : undefined;
+
+	const shortToPlaceholder = new Map<string, string>();
+	for (const [name, value] of shortEntries) {
+		if (!shortToPlaceholder.has(value)) shortToPlaceholder.set(value, placeholder(name));
+	}
+	const shortKeys = [...shortToPlaceholder.keys()].sort((a, b) => b.length - a.length);
+	const shortRe =
+		shortKeys.length > 0
+			? new RegExp(`(?<![A-Za-z0-9_])(${shortKeys.map(escapeRegex).join("|")})(?![A-Za-z0-9_])`, "g")
+			: undefined;
+
 	const tokenRe = /[A-Za-z0-9+/_-]{8,}={0,2}|[0-9a-fA-F]{8,}/g;
 
-	return (text: string) =>
-		text
-			.replace(exactRe, (match) => valueToPlaceholder.get(match) ?? match)
-			.replace(tokenRe, (token) => tryDecodeToken(token, secrets, minLength) ?? token)
-			.replace(/[^\n]*/g, (line) => {
-				// Catch wrapped base64/hex lines: strip spaces and try decoding the whole line.
-				const compact = line.replace(/\s+/g, "");
-				if (compact.length < 12) return line;
-				if (!/^[A-Za-z0-9+/=_-]+$/.test(compact) && !/^[0-9a-fA-F]+$/.test(compact)) return line;
-				return tryDecodeToken(compact, secrets, minLength) ?? line;
-			});
+	return (text: string) => {
+		let out = text;
+		if (exactRe) out = out.replace(exactRe, (match) => valueToPlaceholder.get(match) ?? match);
+		if (shortRe) out = out.replace(shortRe, (_match, value: string) => shortToPlaceholder.get(value) ?? value);
+		out = out.replace(tokenRe, (token) => tryDecodeToken(token, secrets, minLength) ?? token);
+		return out.replace(/[^\n]*/g, (line) => {
+			// Catch wrapped base64/hex lines: strip spaces and try decoding the whole line.
+			const compact = line.replace(/\s+/g, "");
+			if (compact.length < 12) return line;
+			if (!/^[A-Za-z0-9+/=_-]+$/.test(compact) && !/^[0-9a-fA-F]+$/.test(compact)) return line;
+			return tryDecodeToken(compact, secrets, minLength) ?? line;
+		});
+	};
 }
 
 /** Recursively scrub strings in a JSON-like value (arrays/objects); primitives pass through. */
