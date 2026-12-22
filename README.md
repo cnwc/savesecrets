@@ -48,9 +48,12 @@ From inside pi:
 
 ## Install
 
-Auto-discovered at `~/.pi/agent/extensions/savesecrets` (symlinked to this directory).
-For a declarative setup, copy the files into `nixos-config/home/pi/` and add them to the
-pi extension list.
+Installed declaratively via `nixos-config/home/pi.nix`: runtime files are copied from
+`home/pi/savesecrets/` and home-manager links them into
+`~/.pi/agent/extensions/savesecrets`. This repo holds the upstream source copy, tests, and
+notes; after editing source here, copy `core.ts`/`index.ts`/`package.json` into
+`nixos-config/home/pi/savesecrets/` and run `home-manager switch --flake .#cnw`.
+Runtime secrets stay outside Nix at `~/.pi/agent/savesecrets.json` (0600).
 
 ## Tests
 
