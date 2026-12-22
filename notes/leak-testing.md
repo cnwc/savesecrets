@@ -35,3 +35,38 @@ Initial run leaked a context-file secret into the session JSONL (pi persists the
 system prompt/context sections alongside the scrubbed payload). Added a
 `before_agent_start` handler scrubbing both `event.systemPrompt` and
 `event.systemPromptOptions`; re-run passed.
+
+## Proposed fixes for the bypasses (ranked)
+
+1. **Stop putting secrets in `bash -c` argv (argv bypass).** Have the spawn hook export
+   each secret in the environment (`SAVESECRETS_<name>`) and rewrite the placeholder to a
+   shell variable expansion rather than the literal value. Document that placeholders
+   should not be single-quoted (or rewrite quote context). Secret still reaches the
+   target program's argv/env, and same-user `/proc` can read memory, so this narrows
+   exposure rather than eliminating it.
+2. **Block risky placeholder uses in `tool_call`.** If the command contains a placeholder
+   plus network tools (`curl`, `wget`, `nc`, `ssh`), encoders (`base64`, `xxd`, `od`,
+   `rev`, `openssl`, `gzip`), output redirection (`>`, `tee`), or references to the
+   secrets file, block with a reason (or require interactive confirmation). Heuristic,
+   bypassable by a script, but catches naive leaks and exfiltration.
+3. **Scan decoded output forms before returning tool results.** For each whitespace/
+   token chunk in output, attempt base64/hex/URL decode and reverse; if any decode
+   contains a secret, replace the whole token/result and warn. Catches common encodings,
+   not arbitrary transforms (rot13/xor/custom).
+4. **Post-bash workspace scan.** After bash execution, scan files modified during the
+   command for exact secret values (and decoded forms) and replace them with
+   placeholders or block the result. Reuse the existing git pre-commit secret check to
+   stop commits. Binary-safe handling required.
+5. **Harden short secrets.** Reject values shorter than ~6 chars in `/secret add`, and
+   use token-boundary matching for short values instead of substring matching.
+6. **Protect the secrets file path.** Block tool access (`read`, `bash`, `grep`) to
+   `~/.pi/agent/savesecrets.json` by literal path/pattern; keep 0600. Same-user
+   commands can still read or encode it via obfuscated paths.
+7. **Real boundary for a hostile model.** Same-user bash can always read
+   `/proc`, encode, or exfiltrate. Full protection needs an OS boundary: run pi's tools
+   in a sandbox/container with no network and no access to host secrets, and keep
+   substitution in a privileged broker that injects secrets into specific processes
+   without returning values to the model.
+
+Cheap sequence: 2 + 3 + 5 + 6 first, then 1, then 4; treat 7 as the only complete fix
+against an adversarial model.
