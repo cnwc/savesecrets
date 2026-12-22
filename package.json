@@ -1,0 +1,5 @@
+{
+  "name": "pi-savesecrets",
+  "private": true,
+  "type": "module"
+}
