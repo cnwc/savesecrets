@@ -1,9 +1,13 @@
-import { readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 /** Placeholder syntax the agent sees in place of a real secret. */
 export const PLACEHOLDER_RE = /\{\{secret:([A-Za-z0-9_.-]+)\}\}/g;
+/** Values shorter than this are too common to scrub safely. */
+export const MIN_SCRUB_LENGTH = 4;
+/** /secret add refuses values shorter than this. */
+export const MIN_ADDED_SECRET_LENGTH = 6;
 
 export type SecretMap = Record<string, string>;
 
@@ -53,28 +57,158 @@ export function createSecretsLoader(file = defaultSecretsFile()): () => SecretMa
 	};
 }
 
-/** Replace {{secret:NAME}} placeholders in a shell command with real values. */
-export function substitutePlaceholders(text: string, secrets: SecretMap): string {
-	return text.replace(PLACEHOLDER_RE, (whole, name: string) => {
-		return Object.hasOwn(secrets, name) ? secrets[name] : whole;
-	});
+/** Environment variable name used for a secret in spawned shells. */
+export function envVarName(name: string): string {
+	return `SAVESECRETS_${name.replace(/[^A-Za-z0-9]/g, "_")}`;
 }
 
-/** Build a function that turns any text containing real secret values back into placeholders. */
-export function createScrubber(secrets: SecretMap, minLength = 4): (text: string) => string {
-	const pairs = Object.entries(secrets)
-		.filter(([, value]) => value.length >= minLength)
-		// Longest values first, so a secret that contains another secret wins.
-		.sort((a, b) => b[1].length - a[1].length);
-	if (pairs.length === 0) return (text) => text;
+export interface PreparedCommand {
+	command: string;
+	env: Record<string, string>;
+}
+
+/**
+ * Rewrite {{secret:NAME}} placeholders to shell references to environment
+ * variables and return the env additions. The real secret never appears in
+ * the `bash -c` command string (so not in argv). Handles single-quoted,
+ * double-quoted, and unquoted placeholders.
+ */
+export function prepareCommand(command: string, secrets: SecretMap): PreparedCommand {
+	const env: Record<string, string> = {};
+	let out = "";
+	let quote: "none" | "single" | "double" = "none";
+	let i = 0;
+
+	while (i < command.length) {
+		if (command.startsWith("{{secret:", i)) {
+			const end = command.indexOf("}}", i + 9);
+			if (end !== -1) {
+				const name = command.slice(i + 9, end);
+				if (/^[A-Za-z0-9_.-]+$/.test(name) && Object.hasOwn(secrets, name)) {
+					const key = envVarName(name);
+					env[key] = secrets[name];
+					const ref = `\${${key}}`;
+					out += quote === "single" ? `'"${ref}"'` : ref;
+					i = end + 2;
+					continue;
+				}
+			}
+		}
+
+		const ch = command[i];
+		if (quote === "single") {
+			if (ch === "'") quote = "none";
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === "\\") {
+			out += ch;
+			if (i + 1 < command.length) out += command[i + 1];
+			i += 2;
+			continue;
+		}
+		if (quote === "double") {
+			if (ch === '"') quote = "none";
+			out += ch;
+			i++;
+			continue;
+		}
+		if (ch === "'") quote = "single";
+		else if (ch === '"') quote = "double";
+		out += ch;
+		i++;
+	}
+
+	return { command: out, env };
+}
+
+function escapeRegex(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Raw, reversed, URL-encoded, base64 (standard/url-safe, padded/unpadded), hex forms. */
+function encodedForms(value: string): string[] {
+	const forms = new Set<string>();
+	const b64 = Buffer.from(value, "utf8").toString("base64");
+	const b64url = b64.replace(/\+/g, "-").replace(/\//g, "_");
+	const hex = Buffer.from(value, "utf8").toString("hex");
+	forms.add(value);
+	forms.add([...value].reverse().join(""));
+	forms.add(encodeURIComponent(value));
+	forms.add(b64);
+	forms.add(b64.replace(/=+$/, ""));
+	forms.add(b64url);
+	forms.add(b64url.replace(/=+$/, ""));
+	forms.add(hex);
+	forms.add(hex.toUpperCase());
+	return [...forms];
+}
+
+function placeholderForDecoded(decoded: string, secrets: SecretMap, minLength: number): string | undefined {
+	for (const [name, value] of Object.entries(secrets)) {
+		if (value.length >= minLength && decoded.includes(value)) return placeholder(name);
+	}
+	return undefined;
+}
+
+function tryDecodeToken(token: string, secrets: SecretMap, minLength: number): string | undefined {
+	// Hex token
+	if (/^[0-9a-fA-F]+$/.test(token) && token.length % 2 === 0 && token.length >= 8) {
+		try {
+			const decoded = Buffer.from(token, "hex").toString("utf8");
+			const hit = placeholderForDecoded(decoded, secrets, minLength);
+			if (hit) return hit;
+		} catch {
+			// not hex
+		}
+	}
+	// Base64 / base64url token
+	if (/^[A-Za-z0-9+/_-]+={0,2}$/.test(token) && token.length >= 8) {
+		const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
+		const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+		try {
+			const decoded = Buffer.from(padded, "base64").toString("utf8");
+			const hit = placeholderForDecoded(decoded, secrets, minLength);
+			if (hit) return hit;
+		} catch {
+			// not base64
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Build a function that turns any text containing real secret values — raw or
+ * in common encodings (reverse, URL-encode, base64, hex) — back into placeholders.
+ */
+export function createScrubber(secrets: SecretMap, minLength = MIN_SCRUB_LENGTH): (text: string) => string {
+	const entries = Object.entries(secrets).filter(([, value]) => value.length >= minLength);
+	if (entries.length === 0) return (text) => text;
 
 	const valueToPlaceholder = new Map<string, string>();
-	for (const [name, value] of pairs) {
-		if (!valueToPlaceholder.has(value)) valueToPlaceholder.set(value, placeholder(name));
+	for (const [name, value] of entries) {
+		for (const form of encodedForms(value)) {
+			if (form.length >= minLength && !valueToPlaceholder.has(form)) {
+				valueToPlaceholder.set(form, placeholder(name));
+			}
+		}
 	}
-	const escaped = [...valueToPlaceholder.keys()].map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-	const re = new RegExp(escaped.join("|"), "g");
-	return (text: string) => text.replace(re, (match) => valueToPlaceholder.get(match) ?? match);
+	const keys = [...valueToPlaceholder.keys()].sort((a, b) => b.length - a.length);
+	const exactRe = new RegExp(keys.map(escapeRegex).join("|"), "g");
+	const tokenRe = /[A-Za-z0-9+/_-]{8,}={0,2}|[0-9a-fA-F]{8,}/g;
+
+	return (text: string) =>
+		text
+			.replace(exactRe, (match) => valueToPlaceholder.get(match) ?? match)
+			.replace(tokenRe, (token) => tryDecodeToken(token, secrets, minLength) ?? token)
+			.replace(/[^\n]*/g, (line) => {
+				// Catch wrapped base64/hex lines: strip spaces and try decoding the whole line.
+				const compact = line.replace(/\s+/g, "");
+				if (compact.length < 12) return line;
+				if (!/^[A-Za-z0-9+/=_-]+$/.test(compact) && !/^[0-9a-fA-F]+$/.test(compact)) return line;
+				return tryDecodeToken(compact, secrets, minLength) ?? line;
+			});
 }
 
 /** Recursively scrub strings in a JSON-like value (arrays/objects); primitives pass through. */
@@ -87,4 +221,66 @@ export function scrubValue<T>(value: T, scrub: (s: string) => string): T {
 		return out as T;
 	}
 	return value;
+}
+
+const SKIP_DIRS = new Set([".git", "node_modules", ".cache", "dist", "build", ".venv", "venv"]);
+
+/**
+ * Scan files under `root` modified at/after `sinceMs` (with a 2s tolerance),
+ * replacing secret values (raw or encoded) with placeholders. Returns changed
+ * relative paths. Bounded by maxFiles/maxBytes and skips binary files.
+ */
+export function scrubModifiedFiles(
+	root: string,
+	secrets: SecretMap,
+	sinceMs: number,
+	options: { maxFiles?: number; maxBytes?: number } = {},
+): string[] {
+	const maxFiles = options.maxFiles ?? 5000;
+	const maxBytes = options.maxBytes ?? 2 * 1024 * 1024;
+	if (Object.keys(secrets).length === 0) return [];
+	const scrub = createScrubber(secrets);
+	const changed: string[] = [];
+	let seen = 0;
+	const cutoff = sinceMs - 2000;
+
+	const walk = (dir: string) => {
+		let entries: string[];
+		try {
+			entries = readdirSync(dir);
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (seen >= maxFiles) return;
+			if (SKIP_DIRS.has(entry)) continue;
+			const full = join(dir, entry);
+			let st;
+			try {
+				st = statSync(full);
+			} catch {
+				continue;
+			}
+			if (st.isDirectory()) {
+				walk(full);
+				continue;
+			}
+			if (!st.isFile() || st.size === 0 || st.size > maxBytes || st.mtimeMs < cutoff) continue;
+			seen++;
+			try {
+				const text = readFileSync(full, "utf8");
+				if (text.includes("\u0000")) continue; // binary
+				const scrubbed = scrub(text);
+				if (scrubbed !== text) {
+					writeFileSync(full, scrubbed, "utf8");
+					changed.push(full.slice(root.length).replace(/^[/\\]/, ""));
+				}
+			} catch {
+				// per-file errors leave the file untouched
+			}
+		}
+	};
+
+	walk(root);
+	return changed;
 }

@@ -70,3 +70,22 @@ system prompt/context sections alongside the scrubbed payload). Added a
 
 Cheap sequence: 2 + 3 + 5 + 6 first, then 1, then 4; treat 7 as the only complete fix
 against an adversarial model.
+
+## Fixes implemented (after the battery)
+
+- Placeholders are rewritten to env var references in `prepareCommand` and injected via
+  `spawnHook` env, so the secret no longer appears in `bash -c` argv.
+- `tool_call` gate blocks placeholders combined with network/encoder/redirection/
+  interpreter/`/proc` patterns, and blocks direct secrets-store path access.
+- Scrubber now also replaces reversed, URL-encoded, base64 (std/url-safe, padded or not),
+  and hex forms, plus base64/hex tokens whose decoding contains a secret.
+- Post-bash workspace scan scrubs modified files containing secrets (tested via `dd`).
+- `/secret add` refuses values shorter than 6 chars; README documents residual limits.
+
+Battery after fixes: protected 8/8 pass (including base64-encoded file read and disk
+write scan), controls still 3/3 detect without extension, and all four former bypass
+cases were blocked by the gate (base64, rev, file write, HTTP exfil).
+
+Residual bypasses: arbitrary encodings / split characters, tools not on the risky list,
+writes outside cwd, child processes inheriting env, and anything a same-user process can
+read from `/proc`. Full fix remains an OS sandbox/broker boundary.

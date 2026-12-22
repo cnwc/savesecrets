@@ -2,46 +2,96 @@
  * savesecrets — keep real secrets out of the model's context and logs.
  *
  * The model only ever sees placeholders like {{secret:root-pw}}.
- * - bash commands: placeholders are substituted at process spawn.
- * - tool results: real secret values are scrubbed back to placeholders.
- * - user input: pasted real values are transformed into placeholders.
- * - provider requests: last-resort scrub of the whole payload.
+ * - bash commands: placeholders become env var references; the spawn hook
+ *   injects the real values via env (so no secret in bash -c argv).
+ * - risky commands (network/encoders/redirection/secrets-file access) are blocked.
+ * - modified workspace files are rescanned and scrubbed after a secret-using command.
+ * - tool results, session context, user input, and provider payloads are scrubbed
+ *   back to placeholders, including common encodings.
  *
  * Secrets live in ~/.pi/agent/savesecrets.json (override with SAVESECRETS_FILE):
  *   { "root-pw": "<secret-value>", "openai": "<secret-value>" }
  * A missing file makes the extension inert.
  */
-import { createBashTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashTool, type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
 	createScrubber,
 	createSecretsLoader,
 	defaultSecretsFile,
+	envVarName,
 	loadSecrets,
+	MIN_ADDED_SECRET_LENGTH,
 	placeholder,
+	PLACEHOLDER_RE,
+	prepareCommand,
+	scrubModifiedFiles,
 	scrubValue,
-	substitutePlaceholders,
 	type SecretMap,
 } from "./core.ts";
+
+// A command that combines a secret placeholder with any of these is refused.
+const RISKY_COMMAND_RE =
+	/\b(curl|wget|nc|ncat|netcat|ssh|scp|sftp|telnet|socat|base64|base32|base58|xxd|od|rev|openssl|gzip|bzip2|xz|zstd|gpg|fold|tee|python|python3|node|perl|ruby|awk|sed|printenv)\b|>>?|\/proc\/[^\s]*(environ|cmdline)/i;
+const SECRET_STORE_RE = /savesecrets\.json|SAVESECRETS_FILE/;
 
 export default function (pi: ExtensionAPI) {
 	const getSecrets = createSecretsLoader();
 
-	// Substitution happens at spawn, so the real value never enters the
-	// model-authored tool input or the session log.
+	// Block risky uses of placeholders and direct access to the secrets store.
+	pi.on("tool_call", (event) => {
+		const input = event.input as Record<string, unknown>;
+		const pathish = [input.command, input.path, input.pattern, input.query, input.file]
+			.filter((v) => typeof v === "string")
+			.join("\n");
+		if (SECRET_STORE_RE.test(pathish)) {
+			return { block: true, reason: "savesecrets: access to the secrets store is blocked." };
+		}
+		if (isToolCallEventType("bash", event)) {
+			const command = event.input.command;
+			if (PLACEHOLDER_RE.test(command) && RISKY_COMMAND_RE.test(command)) {
+				return {
+					block: true,
+					reason:
+						"savesecrets: command combines a {{secret:...}} placeholder with a risky operation (network, encoding, redirection, interpreter, or /proc access). Re-run without piping, encoding, redirecting, or scripting the secret.",
+				};
+			}
+		}
+	});
+
+	// Substitution happens at spawn via env vars, so no real secret appears in
+	// the command string passed to `bash -c`.
 	const bashTool = createBashTool(process.cwd(), {
-		spawnHook: ({ command, cwd, env }) => ({
-			command: substitutePlaceholders(command, getSecrets()),
-			cwd,
-			env,
-		}),
+		spawnHook: ({ command, cwd, env }) => {
+			const prepared = prepareCommand(command, getSecrets());
+			return {
+				command: prepared.command,
+				cwd,
+				env: { ...env, ...prepared.env },
+			};
+		},
 	});
 
 	pi.registerTool({
 		...bashTool,
-		execute: (id, params, signal, onUpdate, ctx) =>
-			bashTool.execute(id, params, signal, onUpdate, ctx),
+		execute: async (id, params, signal, onUpdate, ctx) => {
+			const started = Date.now();
+			const usesSecret = new RegExp(PLACEHOLDER_RE.source).test(params.command);
+			const result = await bashTool.execute(id, params, signal, onUpdate, ctx);
+			if (!usesSecret) return result;
+			const changed = scrubModifiedFiles(ctx.cwd, getSecrets(), started);
+			if (changed.length === 0) return result;
+			const note = `\nsavesecrets: replaced secret values with placeholders in modified files: ${changed.join(", ")}`;
+			const content = Array.isArray(result.content) ? [...result.content] : [];
+			const last = content[content.length - 1];
+			if (last && last.type === "text") {
+				content[content.length - 1] = { ...last, text: last.text + note };
+			} else {
+				content.push({ type: "text", text: note.trim() });
+			}
+			return { ...result, content };
+		},
 	});
 
 	// Scrub real secret values out of every tool result before it reaches the
@@ -117,10 +167,20 @@ export default function (pi: ExtensionAPI) {
 				}
 				const value = await ctx.ui.input(`Value for ${placeholder(name)}:`);
 				if (!value) return;
+				if (value.length < MIN_ADDED_SECRET_LENGTH) {
+					ctx.ui.notify(
+						`Secret too short: use at least ${MIN_ADDED_SECRET_LENGTH} characters so it can be scrubbed safely.`,
+						"error",
+					);
+					return;
+				}
 				const map = loadSecrets(file);
 				map[name] = value;
 				save(map);
-				ctx.ui.notify(`Saved ${placeholder(name)} to ${file} (0600)`, "info");
+				ctx.ui.notify(
+					`Saved ${placeholder(name)} (shell env ${envVarName(name)}) to ${file} (0600)`,
+					"info",
+				);
 				return;
 			}
 

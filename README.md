@@ -5,11 +5,20 @@ The agent only ever sees placeholders like `{{secret:root-pw}}`.
 
 ## How it works
 
-- `bash` tool: a `spawnHook` replaces `{{secret:NAME}}` with the real value at process
-  spawn, so the real value never enters the model-authored tool input or session log.
-- `tool_result`: real secret values are scrubbed back to placeholders before the result
-  reaches the model / UI / session.
+- `bash` tool: a `spawnHook` replaces `{{secret:NAME}}` with a shell reference to an
+  environment variable and injects the real value via `env` — the secret is not in the
+  `bash -c` command string / argv.
+- `tool_call`: blocks commands that combine a placeholder with risky operations
+  (network tools, encoders, redirection/`tee`, interpreters, `/proc/*/environ|cmdline`)
+  and blocks direct access to the secrets store path.
+- Post-bash scan: after a secret-using command, files under the cwd modified during the
+  command are rescanned and secret values (raw or encoded) are replaced with placeholders.
+- `tool_result`: real secret values — raw or reversed/URL-encoded/base64/hex, including
+  base64 of larger content containing the secret — are scrubbed back to placeholders
+  before the result reaches the model / UI / session.
 - `input`: a real secret value pasted into the prompt is transformed into its placeholder.
+- `before_agent_start`: system prompt and context-file sections (AGENTS.md) are scrubbed
+  in both the provider prompt and the persisted session transcript.
 - `before_provider_request`: last-resort recursive scrub of the outgoing payload.
 
 Secrets live in `~/.pi/agent/savesecrets.json` (mode 0600, override with
@@ -32,7 +41,7 @@ echo '{{secret:root-pw}}' | su -c 'some command'
 
 From inside pi:
 
-- `/secret add <name>` — prompt for and save a secret
+- `/secret add <name>` — prompt for and save a secret (minimum 6 characters)
 - `/secret list` — list named placeholders
 - `/secret rm <name>` — remove one
 
@@ -42,12 +51,21 @@ Auto-discovered at `~/.pi/agent/extensions/savesecrets` (symlinked to this direc
 For a declarative setup, copy the files into `nixos-config/home/pi/` and add them to the
 pi extension list.
 
+## Tests
+
+- `node --test test/core.test.ts` — unit tests for substitution, scrubbing, file scan.
+- `test/battery.sh [protected|controls|bypass|all]` — real headless pi turns with unique
+  canary secrets; scans stdout/stderr, session JSONL, and the recorded provider payload.
+  See `notes/leak-testing.md`.
+
 ## Known limits
 
-- Any command that can read the secret can also exfiltrate it (e.g. pipe it to `curl`);
-  this prevents accidental context/log leakage, not a hostile model.
-- Scrubbing matches the exact secret string. Encoded/transformed copies (base64, split
-  across lines, etc.) are not caught.
-- Substitution in shell commands places the real value in the shell's argv (visible to
-  the same user via `ps`), not other users' context.
-- Values shorter than 4 characters are not scrubbed (too many false positives).
+- The guardrail is not a security boundary: same-user processes can read `/proc`, decode
+  arbitrary transformations (custom scripts, split characters), or use tools not on the
+  risky list. A hostile model needs an OS sandbox/container with blocked egress.
+- Encoded forms caught are reverse, URL-encode, base64 (standard/url-safe), and hex;
+  arbitrary transforms, character-splitting, and XOR/custom ciphers are not.
+- Files written outside the workspace cwd are not rescanned.
+- The injected env vars are inherited by child processes of that one command.
+- Values shorter than 4 characters are not scrubbed (too many false positives); `/secret
+  add` refuses values under 6 characters.
